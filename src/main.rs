@@ -11,6 +11,7 @@ mod log;
 mod logparse;
 mod nix;
 mod pins;
+mod reach;
 mod resolve;
 mod state;
 mod summary;

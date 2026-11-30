@@ -60,6 +60,14 @@ pub struct Config {
     /// How many evaluations run at once.
     #[serde(default = "default_eval_jobs")]
     pub eval_jobs: usize,
+    /// How long an update waits for an input's host to take a connection
+    /// before leaving that input where it is; 0 does not check.
+    #[serde(default = "default_probe_timeout_seconds")]
+    pub probe_timeout_seconds: u64,
+}
+
+fn default_probe_timeout_seconds() -> u64 {
+    5
 }
 
 fn default_eval_jobs() -> usize {

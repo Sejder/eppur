@@ -979,7 +979,7 @@ fn reconcile_run(
         guard::deadline(limit);
     }
     if let Some(inputs) = update {
-        nix.flake_update(inputs)?;
+        update_flake(&nix, &lock_path, inputs, cfg.probe_timeout_seconds)?;
     }
     let building: Vec<String> = targets.iter().map(|t| t.to_string()).collect();
     inputs::settle(
@@ -1200,6 +1200,31 @@ fn reconcile_run(
     Ok(code)
 }
 
+/// `nix flake update`, leaving the inputs whose host does not take a
+/// connection within `probe` seconds at their locked revision: nix would wait
+/// out the system's connect timeout on each of them before doing the same.
+fn update_flake(nix: &Nix, lock_path: &Path, inputs: &[String], probe: u64) -> Result<()> {
+    if probe == 0 || crate::reach::proxied() {
+        return nix.flake_update(inputs);
+    }
+    let lock = Lock::load(lock_path)?;
+    let probe = probe.min(3600);
+    let Some(plan) = crate::reach::plan(&lock, inputs, std::time::Duration::from_secs(probe))
+    else {
+        return nix.flake_update(inputs);
+    };
+    for (endpoint, skipped) in &plan.skipped {
+        log::warn(&format!(
+            "{endpoint} did not answer within {probe}s; kept {} at the locked revision",
+            skipped.join(", ")
+        ));
+    }
+    if plan.update.is_empty() {
+        bail!("none of the inputs to update could be reached; not updating");
+    }
+    nix.flake_update(&plan.update)
+}
+
 /// `nix flake update` that leaves a pinned flake input alone until there is
 /// something new to try, so the lock only changes when something upstream did:
 /// a fleet's "nothing changed" check goes on working while an input is pinned.
@@ -1231,7 +1256,8 @@ pub fn update(at: &Where) -> Result<ExitCode> {
         flake: ctx.flake.clone(),
     });
     let nix = Nix::new(&ctx.flake);
-    nix.flake_update(&[])?;
+    let probe = ctx.config.as_ref().map_or(5, |c| c.probe_timeout_seconds);
+    update_flake(&nix, &lock_path, &[], probe)?;
     inputs::settle(&nix, &lock_path, &pins_path, &deny, None)?;
     inputs::report_update(&before, &lock_path)?;
     guard::settle(|| Ok(()))?;

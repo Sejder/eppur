@@ -124,6 +124,11 @@ in
     default = 4;
     description = "How many evaluations eppur runs at once; each holds a whole system in memory, so lower it on a small machine.";
   };
+  probeTimeoutSeconds = mkOption {
+    type = types.ints.between 0 3600;
+    default = 5;
+    description = "Before an update, how long eppur waits for the host of each flake input fetched over http(s) (github, gitlab, sourcehut, https git and tarball URLs) to take a TCP connection; inputs whose host does not answer stay at their locked revision while the rest update, instead of nix waiting out the system's connect timeout on each. ssh inputs are not checked, nor anything while a proxy variable is set. 0 does not check.";
+  };
   switcher = mkOption {
     type = types.enum [
       "nh"

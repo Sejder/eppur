@@ -403,7 +403,7 @@ required, the rest default as the module options do):
   "hosts": ["laptop"], "homes": [], "input": "nixpkgs", "warnAfterDays": 14,
   "deny": [], "quiet": false, "commit": false, "switcher": "nh",
   "donors": [], "retrySameDerivationAfterDays": 7, "pinInsecure": true,
-  "nixArgs": [], "evalJobs": 4 }
+  "nixArgs": [], "evalJobs": 4, "probeTimeoutSeconds": 5 }
 ```
 
 ## Options
@@ -431,6 +431,7 @@ required, the rest default as the module options do):
 | `pinInsecure` | `true` | pin a package nixpkgs newly refuses as insecure to the copy this machine already built, or else to a donor's copy that is not refused, instead of holding the host; `false` holds it (see [Insecure](#concepts)) |
 | `nixArgs` | `[ ]` | extra arguments for the nix commands of a run, one element per argument: `[ "--max-jobs" "2" ]`, `--builders`, `--option NAME VALUE`; see `--nix-arg`, which adds to them |
 | `evalJobs` | `4` | how many evaluations run at once; each holds a whole system in memory, so lower it on a small machine |
+| `probeTimeoutSeconds` | `5` | before an update, how long to wait for the host of each flake input fetched over http(s) to take a connection; an input whose host does not answer stays at its locked revision and the rest update (a warning names it), instead of nix waiting out the system's connect timeout on each. ssh inputs are not checked, nor anything while `https_proxy`/`http_proxy`/`all_proxy` is set; `0` does not check |
 | `package` | this flake's | the eppur package |
 | `nixpkgs.<input>` | `{ }` | another nixpkgs to import with pins applied: `source`, `config` (default: this host's `nixpkgs.config`), `argName` |
 | `packageSets` | read-only | every package set eppur pins on this machine, keyed by input |

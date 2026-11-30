@@ -145,6 +145,7 @@ in
           pinInsecure
           nixArgs
           evalJobs
+          probeTimeoutSeconds
           ;
         packageSets = builtins.attrNames cfg.nixpkgs;
       };

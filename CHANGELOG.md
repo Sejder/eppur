@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Before an update, eppur tries a TCP connection to the host of each flake
+  input it would fetch over http(s), waiting `probeTimeoutSeconds` (5). An
+  input whose host does not answer stays at its locked revision while the
+  rest update, with a warning naming it; when none of the inputs to update
+  answers, the update stops. Nix kept such an input too, but only after the
+  system's connect timeout, about two minutes for each input on a host that
+  was down. ssh inputs are not checked, as `~/.ssh/config` may route them
+  elsewhere, nor anything while a proxy variable is set.
+
 ## 0.2.2
 
 - A pin for a failed build is retried at once when the output of the
