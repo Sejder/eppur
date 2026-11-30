@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.3
 
 - Before an update, eppur tries a TCP connection to the host of each flake
   input it would fetch over http(s), waiting `probeTimeoutSeconds` (5). An
