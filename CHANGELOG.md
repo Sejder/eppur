@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.4
 
 - `nixosModules.default` now adds `homeManagerModules.default` to
   `home-manager.sharedModules` automatically when Home Manager is present and
