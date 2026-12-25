@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.5
 
 - New `eppur prune [--dry-run]` removes entries from `pins.json` (and saved
   last-good state files) for hosts, homes and flake inputs that no longer exist
