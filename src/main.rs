@@ -150,11 +150,19 @@ enum Command {
     },
     /// Fold another pins.json into the flake's; per host or home, the entry
     /// for the flake's own lock or else from the newer lock wins, and the
-    /// flake input pins changed last are taken whole.
+    /// flake input pins changed last are taken whole. New incoming targets and
+    /// flake input pins that do not exist in the flake are skipped.
     Merge {
         /// Another pins.json, e.g. one published by a build host.
         #[arg(value_name = "FILE")]
         file: std::path::PathBuf,
+    },
+    /// Remove entries from pins.json (and saved last-good state) for hosts,
+    /// homes and flake inputs that no longer exist in the flake.
+    Prune {
+        /// Show what would be removed without changing any files.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -174,6 +182,7 @@ fn main() -> ExitCode {
         Command::Boot { build } => cmd::reconcile(at, build, cmd::Activation::Boot),
         Command::Update => cmd::update(at),
         Command::Merge { file } => cmd::merge(at, file),
+        Command::Prune { dry_run } => cmd::prune(at, *dry_run),
         Command::Status { json } => cmd::status(at, *json),
         Command::Why { pick, attr } => cmd::why(at, pick, attr),
         Command::Pin {

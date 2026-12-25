@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- New `eppur prune [--dry-run]` removes entries from `pins.json` (and saved
+  last-good state files) for hosts, homes and flake inputs that no longer exist
+  in the flake, and trims retired targets from flake input pins.
+- `eppur merge` now lazily checks the flake's outputs when taking a new
+  incoming target or flake input pin, skipping targets and input pins that no
+  longer exist in the flake so a build host's older published `pins.json` does
+  not resurrect retired entries.
+
 ## 0.2.4
 
 - `nixosModules.default` now adds `homeManagerModules.default` to

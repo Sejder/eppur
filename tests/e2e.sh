@@ -1839,4 +1839,38 @@ case "$(json_report 'builtins.head j.pinned')" in "host b: hello (toypkgs)"*) ;;
 case "$(json_report 'j.error')" in *nosuch*) ;; *) fail "json: error: $(cat "$work/json")" ;; esac
 git -C "$sys" checkout -q -- flake.lock pins.json
 
+step "prune removes retired targets and stale inputs, and merge refuses to resurrect them"
+nix eval --impure --json --expr "
+  let f = builtins.fromJSON (builtins.readFile $sys/pins.json); in
+  f // {
+    hosts = (f.hosts or {}) // { retired = { lockSha256 = \"\"; lockLastModified = 1; pins = {}; }; };
+    homes = (f.homes or {}) // { ghost = { lockSha256 = \"\"; lockLastModified = 1; pins = {}; }; };
+    inputs = (f.inputs or {}) // {
+      gone = { locked = { type = \"path\"; path = \"/x\"; narHash = \"sha256-x\"; }; failedNarHash = \"sha256-y\"; since = \"2026-01-01\"; reason = \"build\"; targets = [\"host b\"]; };
+      toypkgs = { locked = { type = \"path\"; path = \"/x\"; narHash = \"sha256-x\"; }; failedNarHash = \"sha256-y\"; since = \"2026-01-01\"; reason = \"build\"; targets = [\"home ghost\"]; };
+    };
+    inputsChanged = (f.inputsChanged or 0) + 100;
+  }" >"$work/retired.json"
+cp "$work/retired.json" "$sys/pins.json"
+eppur_ prune --dry-run || fail "prune --dry-run failed"
+expect_log "would prune host retired, home ghost, input gone, input toypkgs"
+[ "$(jq_pins 'if f.hosts ? retired && f.homes ? ghost && f.inputs ? gone then "kept" else "gone"')" = kept ] || fail "prune --dry-run changed pins.json"
+eppur_ prune || fail "prune failed"
+expect_log "pruned host retired, home ghost, input gone, input toypkgs"
+[ "$(jq_pins 'if !(f.hosts ? retired) && !(f.homes ? ghost) && (f.hosts ? b) && (f.inputs or {}) == {} then "ok" else "bad"')" = ok ] || fail "prune did not clean pins.json as expected"
+eppur_ prune || fail "second prune failed"
+expect_log "nothing to prune"
+# Make retired.json's inputsChanged newer than the prune timestamp so merge takes it and must filter it.
+nix eval --impure --json --expr "
+  let f = builtins.fromJSON (builtins.readFile $work/retired.json);
+      cur = builtins.fromJSON (builtins.readFile $sys/pins.json); in
+  f // { inputsChanged = (cur.inputsChanged or 0) + 100; }" >"$work/retired-newer.json"
+eppur_ merge "$work/retired-newer.json" || fail "merge with retired targets failed"
+expect_log "skipped host retired from"
+expect_log "skipped home ghost from"
+expect_log "skipped input gone from"
+expect_log "skipped input toypkgs from"
+[ "$(jq_pins 'if !(f.hosts ? retired) && !(f.homes ? ghost) && (f.inputs or {}) == {} then "ok" else "resurrected"')" = ok ] || fail "merge resurrected retired targets or inputs"
+git -C "$sys" checkout -q -- flake.lock pins.json
+
 printf '\nall e2e steps passed\n'

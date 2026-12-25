@@ -34,13 +34,17 @@ pub fn key(text: &str) -> String {
 
 /// Where the last lock that built is kept: one file per flake and target, and
 /// one per flake for targets that have not built yet.
-fn last_good_path(flake: &Path, target: Option<&Target>) -> Option<PathBuf> {
+fn last_good_path_in(dir: &Path, flake: &Path, target: Option<&Target>) -> PathBuf {
     let flake = flake.to_string_lossy();
     let name = match target {
         Some(t) => format!("last-good-{}.lock", key(&format!("{flake}\0{t}"))),
         None => format!("last-good-{}.lock", key(&flake)),
     };
-    Some(state_dir()?.join(name))
+    dir.join(name)
+}
+
+fn last_good_path(flake: &Path, target: Option<&Target>) -> Option<PathBuf> {
+    Some(last_good_path_in(&state_dir()?, flake, target))
 }
 
 /// The run lock for a flake that is not in a git repository.
@@ -86,6 +90,22 @@ pub fn save_last_good(flake: &Path, target: Option<&Target>, lock: &Lock) -> Res
     write_atomic(&path, lock.bytes())
 }
 
+/// Remove any saved last-good lock and pins for `target`. Missing files are
+/// ignored.
+pub fn remove_last_good(flake: &Path, target: &Target) {
+    if let Some(dir) = state_dir() {
+        remove_last_good_in(&dir, flake, target);
+    }
+}
+
+fn remove_last_good_in(dir: &Path, flake: &Path, target: &Target) {
+    let lock = last_good_path_in(dir, flake, Some(target));
+    let pins = lock.with_extension("pins.json");
+    for path in [lock, pins] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,5 +138,29 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, home);
         assert_ne!(a, any);
+    }
+
+    #[test]
+    fn remove_last_good_deletes_only_that_targets_files() {
+        let dir = std::env::temp_dir().join(format!("eppur-rm-state-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let flake = Path::new("/home/alice/nixos");
+        let gone = Target::new(Kind::Home, "mikke");
+        let kept = Target::new(Kind::Nixos, "laptop");
+        let gone_lock = last_good_path_in(&dir, flake, Some(&gone));
+        let gone_pins = gone_lock.with_extension("pins.json");
+        let kept_lock = last_good_path_in(&dir, flake, Some(&kept));
+        let fallback = last_good_path_in(&dir, flake, None);
+        for p in [&gone_lock, &gone_pins, &kept_lock, &fallback] {
+            std::fs::write(p, "{}").unwrap();
+        }
+        remove_last_good_in(&dir, flake, &gone);
+        assert!(!gone_lock.exists());
+        assert!(!gone_pins.exists());
+        assert!(kept_lock.exists());
+        assert!(fallback.exists());
+        // Missing files are ignored.
+        remove_last_good_in(&dir, flake, &gone);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

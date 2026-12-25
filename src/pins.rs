@@ -240,6 +240,19 @@ impl InputPin {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Pruned {
+    pub targets: Vec<(Kind, String)>,
+    pub inputs: Vec<String>,
+    pub trimmed_input_targets: bool,
+}
+
+impl Pruned {
+    pub fn is_empty(&self) -> bool {
+        self.targets.is_empty() && self.inputs.is_empty() && !self.trimmed_input_targets
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PinsFile {
     pub version: u32,
@@ -390,6 +403,103 @@ impl PinsFile {
         }
         section.insert(name.to_string(), entry);
         true
+    }
+
+    /// Drop input pins for inputs absent from `lock_inputs`, and drop targets
+    /// absent from `hosts`/`homes` from `InputPin.targets` (removing an input
+    /// pin when every explicit target it listed is gone; untargeted pins stay).
+    /// Returns `(removed_input_names, trimmed_any_remaining_targets)`.
+    pub fn prune_inputs(
+        &mut self,
+        hosts: Option<&[String]>,
+        homes: Option<&[String]>,
+        lock_inputs: Option<&[String]>,
+        touch: bool,
+    ) -> (Vec<String>, bool) {
+        let mut removed = Vec::new();
+        let mut trimmed = false;
+        let mut changed = false;
+        if let Some(known_inputs) = lock_inputs {
+            let stale_inputs: Vec<String> = self
+                .inputs
+                .keys()
+                .filter(|i| !known_inputs.iter().any(|k| k == *i))
+                .cloned()
+                .collect();
+            for name in stale_inputs {
+                self.inputs.remove(&name);
+                removed.push(name);
+                changed = true;
+            }
+        }
+        let target_exists = |label: &str| -> bool {
+            let Some((noun, name)) = label.split_once(' ') else {
+                return true;
+            };
+            let known = match noun {
+                "host" => hosts,
+                "home" => homes,
+                _ => return true,
+            };
+            known.is_none_or(|names| names.iter().any(|n| n == name))
+        };
+        let mut empty_inputs = Vec::new();
+        for (input, pin) in &mut self.inputs {
+            if pin.targets.is_empty() {
+                continue;
+            }
+            let before = pin.targets.len();
+            pin.targets.retain(|t| target_exists(t));
+            if pin.targets.len() != before {
+                changed = true;
+                if pin.targets.is_empty() {
+                    empty_inputs.push(input.clone());
+                } else {
+                    trimmed = true;
+                }
+            }
+        }
+        for name in empty_inputs {
+            self.inputs.remove(&name);
+            removed.push(name);
+        }
+        if touch && changed {
+            self.touch_inputs();
+        }
+        (removed, trimmed)
+    }
+
+    /// Remove entries whose target is not in the flake's outputs for that kind,
+    /// drop removed targets from flake input pins (removing an input pin that
+    /// only broke removed targets), and drop input pins for inputs no longer in
+    /// `lock_inputs`. A `None` list means that source could not be read, so it
+    /// is left untouched.
+    pub fn prune(
+        &mut self,
+        hosts: Option<&[String]>,
+        homes: Option<&[String]>,
+        lock_inputs: Option<&[String]>,
+    ) -> Pruned {
+        let mut out = Pruned::default();
+        for (kind, known) in [(Kind::Nixos, hosts), (Kind::Home, homes)] {
+            let Some(names) = known else {
+                continue;
+            };
+            let section = self.section_mut(kind);
+            let stale: Vec<String> = section
+                .keys()
+                .filter(|n| !names.iter().any(|k| k == *n))
+                .cloned()
+                .collect();
+            for name in stale {
+                section.remove(&name);
+                out.targets.push((kind, name));
+            }
+        }
+        let (inputs, trimmed) = self.prune_inputs(hosts, homes, lock_inputs, true);
+        out.inputs = inputs;
+        out.trimmed_input_targets = trimmed;
+        out
     }
 }
 
@@ -704,5 +814,75 @@ mod tests {
         assert!(e.remove("nixpkgs", "hello").is_some());
         assert!(e.pins.is_empty());
         assert!(e.inputs_pinning("hello").is_empty());
+    }
+
+    #[test]
+    fn prune_removes_absent_targets_and_stale_input_pins() {
+        let mut f = PinsFile::default();
+        f.set(Kind::Nixos, "laptop", entry(5));
+        f.set(Kind::Nixos, "retired", entry(4));
+        f.set(Kind::Home, "mikke", entry(3));
+
+        let ip = |targets: &[&str]| InputPin {
+            locked: serde_json::json!({ "type": "github", "rev": "a", "narHash": "sha256-A" }),
+            failed_nar_hash: "sha256-B".into(),
+            since: "2026-10-01".into(),
+            reason: Reason::Build,
+            failed_drv: None,
+            error: None,
+            targets: targets.iter().map(|s| s.to_string()).collect(),
+            retrying: false,
+        };
+        f.inputs.insert("gone-input".into(), ip(&["host laptop"]));
+        f.inputs.insert("only-retired".into(), ip(&["home mikke"]));
+        f.inputs
+            .insert("mixed".into(), ip(&["host laptop", "home mikke"]));
+        f.inputs.insert("untargeted".into(), ip(&[]));
+
+        let hosts = vec!["laptop".to_string()];
+        let homes: Vec<String> = Vec::new();
+        let lock_inputs = vec![
+            "only-retired".to_string(),
+            "mixed".to_string(),
+            "untargeted".to_string(),
+        ];
+
+        let pruned = f.prune(Some(&hosts), Some(&homes), Some(&lock_inputs));
+        assert_eq!(
+            pruned.targets,
+            vec![
+                (Kind::Nixos, "retired".to_string()),
+                (Kind::Home, "mikke".to_string()),
+            ]
+        );
+        assert_eq!(pruned.inputs, vec!["gone-input", "only-retired"]);
+        assert!(pruned.trimmed_input_targets);
+        assert!(!pruned.is_empty());
+        assert!(f.entry(Kind::Nixos, "laptop").is_some());
+        assert!(f.entry(Kind::Nixos, "retired").is_none());
+        assert!(f.entry(Kind::Home, "mikke").is_none());
+        assert!(!f.inputs.contains_key("gone-input"));
+        assert!(!f.inputs.contains_key("only-retired"));
+        assert_eq!(f.inputs["mixed"].targets, vec!["host laptop"]);
+        assert!(f.inputs["untargeted"].targets.is_empty());
+        assert!(f.inputs_changed > 0);
+
+        // Second run finds nothing to prune.
+        assert!(
+            f.prune(Some(&hosts), Some(&homes), Some(&lock_inputs))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn prune_skips_sections_that_could_not_be_evaluated() {
+        let mut f = PinsFile::default();
+        f.set(Kind::Nixos, "retired", entry(4));
+        f.set(Kind::Home, "mikke", entry(3));
+
+        let pruned = f.prune(None, Some(&[]), None);
+        assert_eq!(pruned.targets, vec![(Kind::Home, "mikke".to_string())]);
+        assert!(f.entry(Kind::Nixos, "retired").is_some());
+        assert!(f.entry(Kind::Home, "mikke").is_none());
     }
 }

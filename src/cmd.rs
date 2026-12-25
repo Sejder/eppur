@@ -1286,14 +1286,46 @@ pub fn merge(at: &Where, other: &Path) -> Result<ExitCode> {
     let pins_path = ctx.pins_path();
     ensure_pins(&pins_path, Git::open(&ctx.flake).as_ref(), false)?;
     let mut file = PinsFile::load(&pins_path)?;
-    let lock_sha256 = Lock::load(&ctx.flake.join("flake.lock"))
-        .ok()
-        .map(|l| l.sha256());
+    let lock = Lock::load(&ctx.flake.join("flake.lock")).ok();
+    let lock_sha256 = lock.as_ref().map(|l| l.sha256());
+    let lock_inputs = lock.as_ref().map(|l| l.inputs());
+    let nix = Nix::new(&ctx.flake);
+    let mut host_names: Option<Option<Vec<String>>> = None;
+    let mut home_names: Option<Option<Vec<String>>> = None;
+    let load_output = |slot: &mut Option<Option<Vec<String>>>, output: &str| {
+        slot.get_or_insert_with(|| {
+            let names = nix.output_names(output);
+            if names.is_none() {
+                log::warn(&format!(
+                    "could not evaluate {output}; not filtering incoming entries for it"
+                ));
+            }
+            names
+        });
+    };
     let mut taken = 0;
     for (kind, name, entry) in incoming.entries() {
         let target = Target::new(kind, name);
         if file.entry(kind, name) == Some(entry) {
             continue;
+        }
+        if file.entry(kind, name).is_none() {
+            let (slot, output) = match kind {
+                Kind::Nixos => (&mut host_names, "nixosConfigurations"),
+                Kind::Home => (&mut home_names, "homeConfigurations"),
+            };
+            load_output(slot, output);
+            if slot
+                .as_ref()
+                .and_then(|o| o.as_deref())
+                .is_some_and(|names| !names.iter().any(|n| n == name))
+            {
+                log::info(&format!(
+                    "skipped {target} from {}: not in the flake",
+                    other.display()
+                ));
+                continue;
+            }
         }
         if file.merge_for_lock(kind, name, entry.clone(), lock_sha256.as_deref()) {
             taken += 1;
@@ -1304,12 +1336,45 @@ pub fn merge(at: &Where, other: &Path) -> Result<ExitCode> {
             ));
         }
     }
+    let before_inputs = file.inputs.clone();
     if file.merge_inputs(&incoming) {
-        taken += 1;
-        log::detail(&format!(
-            "took the flake input pins from {}",
-            other.display()
-        ));
+        if !file.inputs.is_empty() {
+            let needs_hosts = file
+                .inputs
+                .values()
+                .flat_map(|p| &p.targets)
+                .any(|t| t.starts_with("host "));
+            let needs_homes = file
+                .inputs
+                .values()
+                .flat_map(|p| &p.targets)
+                .any(|t| t.starts_with("home "));
+            if needs_hosts {
+                load_output(&mut host_names, "nixosConfigurations");
+            }
+            if needs_homes {
+                load_output(&mut home_names, "homeConfigurations");
+            }
+            let (dropped, _) = file.prune_inputs(
+                host_names.as_ref().and_then(|o| o.as_deref()),
+                home_names.as_ref().and_then(|o| o.as_deref()),
+                lock_inputs.as_deref(),
+                false,
+            );
+            for input in dropped {
+                log::info(&format!(
+                    "skipped input {input} from {}: not in the flake",
+                    other.display()
+                ));
+            }
+        }
+        if file.inputs != before_inputs {
+            taken += 1;
+            log::detail(&format!(
+                "took the flake input pins from {}",
+                other.display()
+            ));
+        }
     }
     file.save(&pins_path)?;
     log::change(&format!(
@@ -1319,6 +1384,59 @@ pub fn merge(at: &Where, other: &Path) -> Result<ExitCode> {
         other.display(),
         pins_path.display()
     ));
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn prune(at: &Where, dry_run: bool) -> Result<ExitCode> {
+    let ctx = Ctx::open(at, false)?;
+    ctx.announce();
+    check_flake(&ctx)?;
+    let _run_lock = guard::lock_flake(&ctx.flake)?;
+    let pins_path = ctx.pins_path();
+    if !pins_path.exists() {
+        log::info("nothing to prune");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut file = PinsFile::load(&pins_path)?;
+    let nix = Nix::new(&ctx.flake);
+    let hosts = nix.output_names("nixosConfigurations");
+    let homes = nix.output_names("homeConfigurations");
+    if hosts.is_none() && homes.is_none() {
+        bail!("could not evaluate flake outputs nixosConfigurations or homeConfigurations");
+    }
+    if hosts.is_none() {
+        log::warn("could not evaluate nixosConfigurations; leaving host entries alone");
+    }
+    if homes.is_none() {
+        log::warn("could not evaluate homeConfigurations; leaving home entries alone");
+    }
+    let lock_inputs = Lock::load(&ctx.flake.join("flake.lock"))
+        .ok()
+        .map(|l| l.inputs());
+    let pruned = file.prune(hosts.as_deref(), homes.as_deref(), lock_inputs.as_deref());
+    if pruned.is_empty() {
+        log::info("nothing to prune");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut parts: Vec<String> = pruned
+        .targets
+        .iter()
+        .map(|(kind, name)| Target::new(*kind, name).to_string())
+        .chain(pruned.inputs.iter().map(|i| format!("input {i}")))
+        .collect();
+    if pruned.trimmed_input_targets {
+        parts.push("stale targets from flake input pins".into());
+    }
+    if dry_run {
+        log::set_dry_run(true);
+        log::change(&format!("would prune {}", parts.join(", ")));
+        return Ok(ExitCode::SUCCESS);
+    }
+    file.save(&pins_path)?;
+    for (kind, name) in &pruned.targets {
+        state::remove_last_good(&ctx.flake, &Target::new(*kind, name));
+    }
+    log::change(&format!("pruned {}", parts.join(", ")));
     Ok(ExitCode::SUCCESS)
 }
 

@@ -322,12 +322,13 @@ The verbs follow `nh` and `nixos-rebuild`:
 | `eppur clear <attr> [--input I]` (or `unpin`) | remove a pin; if the package still fails, the next run pins it again at the revision it last built with |
 | `eppur clear --flake-input I` | remove a flake input's pin; `flake.lock` stays until the next update moves it, and it is pinned again if it still fails then |
 | `eppur clear --held` | release a held host or home: drop its held lock, so machines that skip held entries update again, and the next run builds it with the current lock |
-| `eppur merge <file>` | fold another `pins.json` in; per host or home, the entry from the newer lock wins, keeping pins made by hand here |
+| `eppur merge <file>` | fold another `pins.json` in; per host or home, the entry from the newer lock wins, keeping pins made by hand here; new incoming targets and input pins absent from the flake are skipped |
+| `eppur prune [--dry-run]` | remove entries from `pins.json` (and saved last-good state) for hosts, homes and flake inputs that no longer exist in the flake |
 
 `why`, `pin`, `retry` and `clear` act on this machine's entry, or on `--host NAME` /
 `--home NAME`, which must be configured (or, for `why` and `clear`, have an
-entry). `pin`, `clear` and `merge` only change `pins.json`; the next `build`,
-`switch` or `boot` applies it, and commits it with `--commit` or
+entry). `pin`, `clear`, `merge` and `prune` only change `pins.json`; the next
+`build`, `switch` or `boot` applies it, and commits it with `--commit` or
 `programs.eppur.commit`.
 
 `--config FILE`, `--flake DIR`, `-q` and `-v` work before or after the
@@ -379,7 +380,7 @@ added; none will change meaning within version 1.
 
 eppur works in a dirty tree. When it commits, it commits only `flake.lock`
 and `pins.json`, without running git hooks or signing. A run takes a lock on the
-flake (also taken by `update`, `pin`, `clear` and `merge`), so a timer run and a manual
+flake (also taken by `update`, `pin`, `clear`, `merge` and `prune`), so a timer run and a manual
 run cannot overlap, and Ctrl-C or SIGTERM puts both files back. A flake path
 containing `#` or `?` is refused, since nix would read those as part of a
 flake reference. On a terminal, builds are shown through
