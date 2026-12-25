@@ -282,6 +282,41 @@ fn describe_skipped(skipped: &[(String, String, String)]) -> String {
         .join("; ")
 }
 
+const INEFFECTIVE_PIN_HINT: &str = "it may come from a separate pkgs without eppur's overlay";
+
+/// Pins already in `entry` whose recorded `root_drv` is still an ancestor of
+/// the failing derivation in the system closure, meaning the pin did not
+/// replace that derivation in the closure.
+fn ineffective_pins<'a>(
+    entry: &'a Entry,
+    ancestors: &HashSet<String>,
+) -> Vec<(&'a str, &'a str, &'a str)> {
+    entry
+        .iter()
+        .filter_map(|(input, attr, pin)| {
+            let root = pin.root_drv.as_deref()?;
+            ancestors.contains(root).then_some((input, attr, root))
+        })
+        .collect()
+}
+
+/// Pins already in `entry` for `root` whose package set no longer matches
+/// `root` (because the pin changed that set, yet `root` stayed in the closure).
+fn ineffective_pins_for_root<'a>(
+    entry: &'a Entry,
+    root: &str,
+    matched: &[(String, String)],
+) -> Vec<(&'a str, &'a str)> {
+    entry
+        .iter()
+        .filter_map(|(input, attr, pin)| {
+            (pin.root_drv.as_deref() == Some(root)
+                && !matched.iter().any(|(i, a)| i == input && a == attr))
+            .then_some((input, attr))
+        })
+        .collect()
+}
+
 /// A pin to a donor's copy of a package nixpkgs refuses as insecure, made
 /// before the system evaluated, so before anyone could see what depends on
 /// it. Checked once it evaluates.
@@ -1526,9 +1561,13 @@ impl Engine {
         st: &State,
     ) -> Result<Result<Vec<Wanted>, String>> {
         let mut nodes = HashSet::new();
+        let mut drv_ancestors: HashMap<&str, HashSet<String>> = HashMap::new();
         for drv in failed {
             match graph.ancestors(drv, closure, ASCENT_CAP) {
-                Some(a) => nodes.extend(a),
+                Some(a) => {
+                    nodes.extend(a.iter().cloned());
+                    drv_ancestors.insert(drv.as_str(), a);
+                }
                 None => {
                     return Ok(Err(format!(
                         "{} is a dependency of nearly everything",
@@ -1553,6 +1592,23 @@ impl Engine {
             let roots = match graph.find_roots(drv, closure, ASCENT_CAP, |p| matcher.matches(p)) {
                 Ascent::Roots(r) => r,
                 Ascent::Unpinnable { via } => {
+                    let stale = ineffective_pins(&st.entry, &drv_ancestors[drv.as_str()]);
+                    if !stale.is_empty() {
+                        let reasons: Vec<(String, String, String)> = stale
+                            .into_iter()
+                            .map(|(input, attr, root)| {
+                                (
+                                    attr.to_string(),
+                                    input.to_string(),
+                                    format!(
+                                        "it is pinned there already, yet {} is still in the system closure ({INEFFECTIVE_PIN_HINT})",
+                                        graph.display_name(root)
+                                    ),
+                                )
+                            })
+                            .collect();
+                        return Ok(Err(describe_skipped(&reasons)));
+                    }
                     log::info(&format!(
                         "unpinnable on {}: {} reaches {} without passing a package",
                         st.target,
@@ -1882,6 +1938,23 @@ impl Engine {
                 added.push((input.clone(), attr.clone(), pin));
             }
             if added.is_empty() && kept.is_empty() {
+                if let Some(root) = w.root_drv.as_deref() {
+                    let mut all_skipped: Vec<(String, String, String)> =
+                        ineffective_pins_for_root(&st.entry, root, &w.members)
+                            .into_iter()
+                            .map(|(input, attr)| {
+                                (
+                                    attr.to_string(),
+                                    input.to_string(),
+                                    format!(
+                                        "it is pinned there already, yet the same derivation is still in the system closure ({INEFFECTIVE_PIN_HINT})"
+                                    ),
+                                )
+                            })
+                            .collect();
+                    all_skipped.extend(skipped);
+                    return Err(describe_skipped(&all_skipped));
+                }
                 return Err(describe_skipped(&skipped));
             }
             let attrs: BTreeSet<&str> = w.members.iter().map(|(_, a)| a.as_str()).collect();
@@ -3252,5 +3325,43 @@ mod tests {
             Some("pins.json")
         );
         assert_eq!(flake_relative("/home/alice/nixos/pins.json"), None);
+    }
+
+    #[test]
+    fn ineffective_pins_spot_pinned_roots_still_in_the_closure() {
+        let mut entry = Entry::default();
+        let w = wanted();
+        let pin = w.new_pin(locked("a"), "2026-01-01".into(), "x".into(), None, None);
+        entry.insert("nixpkgs", "app", pin);
+        let manual = Pin::new(locked("a"), "2026-01-01".into(), Reason::Manual, "x".into());
+        entry.insert("nixpkgs", "hand", manual);
+
+        let ancestors: HashSet<String> = [
+            "/nix/store/aaa-lib.drv".into(),
+            "/nix/store/bbb-app.drv".into(),
+            "/nix/store/ccc-system.drv".into(),
+        ]
+        .into();
+        assert_eq!(
+            ineffective_pins(&entry, &ancestors),
+            [("nixpkgs", "app", "/nix/store/bbb-app.drv")]
+        );
+        assert!(
+            ineffective_pins(&entry, &HashSet::from(["/nix/store/zzz-other.drv".into()]))
+                .is_empty()
+        );
+
+        // When another package set still matches the root, the already-pinned
+        // one that no longer matches is flagged; if it still matches, it is not
+        // duplicated here because add_pins already skips it directly.
+        let sibling_only = vec![("nixpkgs-unstable-small".into(), "app".into())];
+        assert_eq!(
+            ineffective_pins_for_root(&entry, "/nix/store/bbb-app.drv", &sibling_only),
+            [("nixpkgs", "app")]
+        );
+        let still_matched = vec![("nixpkgs".into(), "app".into())];
+        assert!(
+            ineffective_pins_for_root(&entry, "/nix/store/bbb-app.drv", &still_matched).is_empty()
+        );
     }
 }

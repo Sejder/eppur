@@ -8,6 +8,7 @@
   defaultFlake,
   defaultSetConfig,
   defaultInput ? "nixpkgs",
+  defaultPinnedOverlays ? true,
 }:
 let
   inherit (lib) mkOption types;
@@ -180,7 +181,7 @@ in
   };
   pinnedOverlays = mkOption {
     type = types.bool;
-    default = true;
+    default = defaultPinnedOverlays;
     description = "Apply this machine's own nixpkgs overlays (those ordered before eppur's) to pinned packages, so a pinned package keeps your patches. A pin is made without them when they do not evaluate against the old nixpkgs, with a warning.";
   };
   importPinned = mkOption {

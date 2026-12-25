@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- `nixosModules.default` now adds `homeManagerModules.default` to
+  `home-manager.sharedModules` automatically when Home Manager is present and
+  eppur is enabled (importing it manually as well is deduplicated via a module
+  key). Hosts using Home Manager with `home-manager.useGlobalPkgs = false`
+  therefore receive eppur's pin overlay without separate wiring.
+- Inside NixOS, `homeManagerModules.default` now inherits
+  `programs.eppur.pinnedOverlays` from the host configuration, and validates
+  `pinsFile` and `argName` assertions even when `useGlobalPkgs = true`.
+- When a package was pinned in an earlier round yet the exact same derivation
+  still fails in the system closure (for example because it comes from a
+  separate `pkgs` without eppur's overlay), eppur now reports that the pin did
+  not replace the derivation in the closure instead of blaming an unmoved
+  sibling package set or running flake-input rollbacks.
+
 ## 0.2.3
 
 - Before an update, eppur tries a TCP connection to the host of each flake

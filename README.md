@@ -485,10 +485,14 @@ programs.eppur.nixpkgs.nixpkgs-unstable = {
 
 ### Home Manager
 
-Inside NixOS, the Home Manager module follows the host's settings and applies
-its pins; `hosts`, `homes` and `autoUpgrade` set there are ignored with a
-warning, so set them in the NixOS configuration. Standalone, it uses its own
-`homes` entry, and `eppur switch` runs `nh home switch` (or
+Inside NixOS, `nixosModules.default` automatically adds
+`homeManagerModules.default` to `home-manager.sharedModules` (importing it
+manually as well is deduplicated). It follows the host's settings and applies
+its pins even when `home-manager.useGlobalPkgs = false`, though
+`useGlobalPkgs = true` is still recommended so NixOS and Home Manager share one
+`pkgs` evaluation. `hosts`, `homes` and `autoUpgrade` set in Home Manager are
+ignored with a warning, so set them in the NixOS configuration. Standalone, it
+uses its own `homes` entry, and `eppur switch` runs `nh home switch` (or
 `home-manager switch` with the native switcher). `autoUpgrade` there is a user
 timer that runs `eppur switch --update`; it runs while you are logged in, or
 always with `loginctl enable-linger`.
@@ -596,9 +600,11 @@ host server  -                                       whole host held  2026-10-01
   glibc update) still fails at switch time.
 - **Configurations are expected at `nixosConfigurations.<host>` and
   `homeConfigurations.<name>`**, with eppur's module imported in each.
-- **Home Manager inside NixOS with `home-manager.useGlobalPkgs = false`** has
-  its own `pkgs`, but its failures are matched against the host's package
-  sets; a package that differs between the two may hold the host instead of
+- **Home Manager inside NixOS with `home-manager.useGlobalPkgs = false`**
+  receives the host's pin overlay automatically through
+  `home-manager.sharedModules`, but its failures are still matched against the
+  host's package sets; if Home Manager's `nixpkgs.config` or overlays cause a
+  package's derivation to differ from NixOS's, it may hold the host instead of
   being pinned. Use `useGlobalPkgs = true`, or a standalone Home Manager.
 - **Linux only.** The package is built for x86_64-linux and aarch64-linux.
 - **A read-only nixpkgs** (`nixosModules.readOnlyPkgs`) cannot take the

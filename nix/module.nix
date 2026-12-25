@@ -45,6 +45,7 @@ let
 
   up = cfg.autoUpgrade;
   readOnlyPkgs = !(options.nixpkgs ? localSystem);
+  hasHmSharedModules = (options ? home-manager) && (options.home-manager ? sharedModules);
   upCommit = if up.commit == null then cfg.commit else up.commit;
   builtLink = "/run/eppur/system";
   activateScript = pkgs.writeShellScript "eppur-activate" ''
@@ -159,6 +160,9 @@ in
         nixpkgs.overlays = lib.mkAfter [
           (overlay cfg.input (if options.nixpkgs.pkgs.isDefined then null else config.nixpkgs.config))
         ];
+      }
+      // lib.optionalAttrs hasHmSharedModules {
+        home-manager.sharedModules = [ self.homeManagerModules.default ];
       }
     ))
     (lib.mkIf (cfg.enable && runsEppur) {

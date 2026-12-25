@@ -65,6 +65,7 @@ in
     defaultPinsFile = osCfg.pinsFile or null;
     defaultFlake = if nhFlake == null then null else toString nhFlake;
     defaultSetConfig = hmNixpkgsConfig;
+    defaultPinnedOverlays = osCfg.pinnedOverlays or true;
   };
 
   config = lib.mkMerge [
@@ -101,7 +102,7 @@ in
         ) cfg.nixpkgs
       );
     }
-    (lib.mkIf (cfg.enable && !globalPkgs) {
+    (lib.mkIf cfg.enable {
       assertions = [
         {
           assertion = cfg.pinsFile != null;
@@ -119,6 +120,8 @@ in
         assertion = set.argName == null || !(builtins.elem set.argName reservedArgs);
         message = "programs.eppur.nixpkgs.${input}.argName = \"${toString set.argName}\" would shadow a module argument";
       }) cfg.nixpkgs;
+    })
+    (lib.mkIf (cfg.enable && !globalPkgs) {
       nixpkgs.overlays = lib.mkAfter [ (overlay cfg.input (config.nixpkgs.config or null)) ];
     })
     (lib.mkIf (cfg.enable && runsEppur) {

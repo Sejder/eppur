@@ -15,7 +15,10 @@
     {
       lib.mkOverlay = import ./nix/overlay.nix;
       nixosModules.default = import ./nix/module.nix self;
-      homeManagerModules.default = import ./nix/hm-module.nix self;
+      homeManagerModules.default = {
+        key = "eppur.homeManagerModules.default";
+        imports = [ (import ./nix/hm-module.nix self) ];
+      };
       homeModules.default = self.homeManagerModules.default;
 
       packages = forAllSystems (
@@ -271,6 +274,7 @@
             modules = [
               hmStub
               self.homeManagerModules.default
+              self.homeManagerModules.default
               {
                 _module.args.pkgs = pkgs;
                 _module.args.osConfig = {
@@ -281,12 +285,66 @@
                     name = "laptop";
                     input = "nixos";
                     pinsFile = pins;
+                    pinnedOverlays = false;
                   };
                 };
                 home.username = "alice";
               }
             ];
           };
+          homeInNixosGlobal = nixpkgs.lib.evalModules {
+            modules = [
+              hmStub
+              self.homeManagerModules.default
+              {
+                _module.args.pkgs = pkgs;
+                _module.args.osConfig = {
+                  networking.hostName = "alice-laptop";
+                  home-manager.useGlobalPkgs = true;
+                  programs.eppur = {
+                    enable = true;
+                    name = "laptop";
+                    pinsFile = pins;
+                  };
+                };
+                home.username = "alice";
+                programs.eppur.nixpkgs.extra = {
+                  source = nixpkgs;
+                  argName = "pkgs";
+                };
+              }
+            ];
+          };
+          nixosWithHm =
+            enable:
+            nixpkgs.lib.nixosSystem {
+              inherit system;
+              modules = [
+                self.nixosModules.default
+                (
+                  { lib, ... }:
+                  {
+                    options.home-manager.sharedModules = lib.mkOption {
+                      type = lib.types.listOf lib.types.raw;
+                      default = [ ];
+                    };
+                    config = {
+                      networking.hostName = "test";
+                      programs.eppur = {
+                        inherit enable;
+                        pinsFile = pins;
+                      };
+                      boot.loader.grub.enable = false;
+                      fileSystems."/" = {
+                        device = "none";
+                        fsType = "tmpfs";
+                      };
+                      system.stateVersion = nixpkgs.lib.trivial.release;
+                    };
+                  }
+                )
+              ];
+            };
           shadowing = nixpkgs.lib.nixosSystem {
             inherit system;
             modules = [
@@ -530,7 +588,15 @@
             assert home.config.programs.eppur.packageSets.extra ? hello;
             assert homeInNixos.config.programs.eppur.name == "laptop";
             assert homeInNixos.config.programs.eppur.input == "nixos";
+            assert homeInNixos.config.programs.eppur.pinnedOverlays == false;
             assert homeInNixos.config.programs.eppur.packageSets ? nixos;
+            assert builtins.length homeInNixos.config.nixpkgs.overlays == 1;
+            assert builtins.length homeInNixosGlobal.config.nixpkgs.overlays == 0;
+            assert builtins.any (a: nixpkgs.lib.hasInfix "argName = \"pkgs\" would shadow" a.message) (
+              failedAssertions homeInNixosGlobal.config
+            );
+            assert builtins.elem self.homeManagerModules.default (nixosWithHm true).config.home-manager.sharedModules;
+            assert (nixosWithHm false).config.home-manager.sharedModules == [ ];
             assert builtins.any (a: nixpkgs.lib.hasInfix "argName = \"pkgs\" would shadow" a.message) (
               failedAssertions shadowing.config
             );
