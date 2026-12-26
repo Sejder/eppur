@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.6
 
 - `eppur status` and `eppur status --json` now group identical package pins
   across hosts and homes into one row naming the affected targets (e.g.
