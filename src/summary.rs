@@ -2,9 +2,10 @@ use crate::config::Target;
 use crate::date;
 use crate::engine::describe;
 use crate::logparse::strip_version;
-use crate::pins::{InputPin, Pin, PinsFile, Reason};
+use crate::pins::{InputPin, Kind, Pin, PinsFile, Reason};
 use regex::Regex;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 struct Item {
@@ -144,8 +145,86 @@ pub fn provides(pin: &Pin) -> String {
     }
 }
 
+/// Targets for the parenthetical in a dashboard item's name: plain host names
+/// when every target is a NixOS host ("galaxybook, home, ideapad, vps"), or
+/// with their kind ("home alice", "host galaxybook, home alice") otherwise.
+pub fn target_list(targets: &[(Kind, &str)]) -> String {
+    let all_hosts = targets.iter().all(|(k, _)| *k == Kind::Nixos);
+    targets
+        .iter()
+        .map(|(k, name)| {
+            if all_hosts {
+                (*name).to_string()
+            } else {
+                format!("{} {name}", k.noun())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Targets for the TARGET column of text `eppur status`: "host laptop",
+/// "hosts galaxybook, home, vps", "home alice", "homes alice, bob", or
+/// "host laptop, home alice" when mixed.
+pub fn target_column(targets: &[(Kind, &str)]) -> String {
+    if targets.is_empty() {
+        return String::new();
+    }
+    if targets.len() == 1 {
+        let (k, name) = targets[0];
+        return format!("{} {name}", k.noun());
+    }
+    let all_hosts = targets.iter().all(|(k, _)| *k == Kind::Nixos);
+    let all_homes = targets.iter().all(|(k, _)| *k == Kind::Home);
+    if all_hosts || all_homes {
+        let plural = if all_hosts { "hosts" } else { "homes" };
+        let names = targets
+            .iter()
+            .map(|(_, n)| *n)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{plural} {names}")
+    } else {
+        targets
+            .iter()
+            .map(|(k, n)| format!("{} {n}", k.noun()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct SetSig {
+    input: String,
+    version: Option<String>,
+    donor: Option<String>,
+    locked: String,
+    rev: Option<String>,
+    rev_date: Option<String>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct PinGroupKey {
+    attr: String,
+    kind: &'static str,
+    detail: String,
+    sets: Vec<SetSig>,
+}
+
+struct PinGroup<'a> {
+    targets: Vec<(Kind, &'a str)>,
+    days: Option<i64>,
+    since: &'a str,
+    pin: &'a Pin,
+    inputs: Vec<&'a str>,
+    per_set: Vec<Value>,
+}
+
 /// A flat summary of a pins file for dashboards, e.g. a homepage customapi
 /// widget: how much is pinned or held, the oldest of it, and one status word.
+///
+/// Identical package pins across targets are grouped into one row listing the
+/// affected targets.
 ///
 /// status is the most urgent of: STALE (a pin or hold older than
 /// warn_after_days), HELD, PINNED, OK.
@@ -159,6 +238,7 @@ pub fn summary(
     let mut pin_entries = 0;
     let mut held = 0;
     let mut items: Vec<Item> = Vec::new();
+    let mut groups: BTreeMap<PinGroupKey, PinGroup<'_>> = BTreeMap::new();
     for (kind, name, entry) in file.entries() {
         let target = Target::new(kind, name);
         if let Some(h) = &entry.held {
@@ -180,7 +260,6 @@ pub fn summary(
             });
         }
         for (attr, sets) in entry.packages() {
-            pins += 1;
             pin_entries += sets.len();
             let pin = sets[0].1;
             let inputs: Vec<&str> = sets.iter().map(|(i, _)| *i).collect();
@@ -190,55 +269,105 @@ pub fn summary(
             } else {
                 format!("{}; pinned to {provided}", cause(pin))
             };
-            let failed_version = pin
-                .root_drv
-                .as_deref()
-                .or(pin.failed_drv.as_deref())
-                .map(|d| name_version(drv_name(d)))
-                .filter(|v| !v.is_empty());
-            let retry_from = (pin.reason == Reason::Build
-                && pin.root_drv.is_some()
-                && retry_same_after_days > 0)
-                .then(|| date::parse(pin.tried.as_deref().unwrap_or(&pin.since)))
-                .flatten()
-                .map(|d| date::format(d + retry_same_after_days));
-            let per_set: Vec<Value> = sets
+            let set_sigs: Vec<SetSig> = sets
                 .iter()
-                .map(|(i, p)| {
+                .map(|(i, p)| SetSig {
+                    input: (*i).to_string(),
+                    version: p.version.clone(),
+                    donor: p.donor.clone(),
+                    locked: describe(&p.locked),
+                    rev: p.locked["rev"].as_str().map(|_| describe(&p.locked)),
+                    rev_date: p.locked["lastModified"]
+                        .as_i64()
+                        .map(|t| date::format(t / 86_400)),
+                })
+                .collect();
+            let per_set: Vec<Value> = set_sigs
+                .iter()
+                .map(|s| {
                     json!({
-                        "input": i,
-                        "version": p.version,
-                        "donor": p.donor,
-                        "rev": p.locked["rev"].as_str().map(|_| describe(&p.locked)),
-                        "rev_date": p.locked["lastModified"].as_i64().map(|t| date::format(t / 86_400)),
+                        "input": s.input,
+                        "version": s.version,
+                        "donor": s.donor,
+                        "rev": s.rev,
+                        "rev_date": s.rev_date,
                     })
                 })
                 .collect();
-            items.push(Item {
-                what: format!("{target}: {attr}"),
+            let key = PinGroupKey {
+                attr: attr.to_string(),
                 kind: pin.reason.as_str(),
-                days: date::parse(&pin.since).map(|d| today - d),
                 detail,
-                fields: json!({
-                    "target": name,
-                    "target_kind": kind.noun(),
-                    "inputs": inputs,
-                    "attr": attr,
-                    "since": pin.since,
-                    "cause": cause(pin),
-                    "failed": pin.failed_drv.as_deref().map(drv_name),
-                    "failed_version": failed_version,
-                    "version": pin.version,
-                    "donor": pin.donor,
-                    "rev": pin.locked["rev"].as_str().map(|_| describe(&pin.locked)),
-                    "rev_date": pin.locked["lastModified"].as_i64().map(|t| date::format(t / 86_400)),
-                    "tried": pin.tried,
-                    "retry_from": retry_from,
-                    "error": pin.error,
-                    "sets": per_set,
-                }),
-            });
+                sets: set_sigs,
+            };
+            let days = date::parse(&pin.since).map(|d| today - d);
+            match groups.get_mut(&key) {
+                Some(group) => {
+                    group.targets.push((kind, name));
+                    if days.unwrap_or(i64::MAX) > group.days.unwrap_or(i64::MAX) {
+                        group.days = days;
+                        group.since = &pin.since;
+                        group.pin = pin;
+                    }
+                }
+                None => {
+                    groups.insert(
+                        key,
+                        PinGroup {
+                            targets: vec![(kind, name)],
+                            days,
+                            since: &pin.since,
+                            pin,
+                            inputs,
+                            per_set,
+                        },
+                    );
+                }
+            }
         }
+    }
+    for (key, group) in groups {
+        pins += 1;
+        let pin = group.pin;
+        let failed_version = pin
+            .root_drv
+            .as_deref()
+            .or(pin.failed_drv.as_deref())
+            .map(|d| name_version(drv_name(d)))
+            .filter(|v| !v.is_empty());
+        let retry_from =
+            (pin.reason == Reason::Build && pin.root_drv.is_some() && retry_same_after_days > 0)
+                .then(|| date::parse(pin.tried.as_deref().unwrap_or(group.since)))
+                .flatten()
+                .map(|d| date::format(d + retry_same_after_days));
+        let targets: Vec<String> = group
+            .targets
+            .iter()
+            .map(|(k, n)| Target::new(*k, n).to_string())
+            .collect();
+        items.push(Item {
+            what: format!("{} ({})", key.attr, target_list(&group.targets)),
+            kind: key.kind,
+            days: group.days,
+            detail: key.detail,
+            fields: json!({
+                "targets": targets,
+                "inputs": group.inputs,
+                "attr": key.attr,
+                "since": group.since,
+                "cause": cause(pin),
+                "failed": pin.failed_drv.as_deref().map(drv_name),
+                "failed_version": failed_version,
+                "version": pin.version,
+                "donor": pin.donor,
+                "rev": pin.locked["rev"].as_str().map(|_| describe(&pin.locked)),
+                "rev_date": pin.locked["lastModified"].as_i64().map(|t| date::format(t / 86_400)),
+                "tried": pin.tried,
+                "retry_from": retry_from,
+                "error": pin.error,
+                "sets": group.per_set,
+            }),
+        });
     }
     for (input, pin) in &file.inputs {
         pins += 1;
@@ -391,12 +520,14 @@ mod tests {
         let s = summary(&f, today(), 14, 7);
         assert_eq!(s["status"], "PINNED");
         assert_eq!(s["pins"], 2);
-        assert_eq!(s["oldest"], "host home: open-webui, 7d");
+        assert_eq!(s["oldest"], "open-webui (home), 7d");
         assert_eq!(s["oldest_days"], 7);
-        assert_eq!(s["list"], "host home: open-webui (7d), host pi: sbctl (1d)");
-        assert_eq!(s["items"][0]["name"], "host home: open-webui");
+        assert_eq!(s["list"], "open-webui (home) (7d), sbctl (pi) (1d)");
+        assert_eq!(s["items"][0]["name"], "open-webui (home)");
         assert_eq!(s["items"][0]["label"], "7d, evaluation failed");
-        assert_eq!(s["items"][1]["name"], "host pi: sbctl");
+        assert_eq!(s["items"][0]["targets"], json!(["host home"]));
+        assert_eq!(s["items"][1]["name"], "sbctl (pi)");
+        assert_eq!(s["items"][1]["targets"], json!(["host pi"]));
         assert_eq!(s["items"].as_array().unwrap().len(), 2);
 
         f.entry_mut(Kind::Nixos, "pi")
@@ -407,6 +538,105 @@ mod tests {
         assert_eq!(
             s["items"][1]["inputs"],
             json!(["nixpkgs", "nixpkgs-unstable"])
+        );
+    }
+
+    #[test]
+    fn identical_pins_across_hosts_are_grouped() {
+        let mut f = PinsFile::default();
+        for (host, hash, since) in [
+            ("galaxybook", "aaaa", "2026-10-23"),
+            ("home", "bbbb", "2026-10-23"),
+            ("ideapad", "cccc", "2026-10-25"),
+            ("vps", "dddd", "2026-10-23"),
+        ] {
+            let mut p = pin(since);
+            p.reason = Reason::Build;
+            p.locked = json!({ "rev": "41313869bff01111", "narHash": "sha256-d" });
+            p.failed_drv = Some(format!("/nix/store/{hash}-nix-fetchers-2.35.drv"));
+            p.version = Some("2.4.0".into());
+            f.entry_mut(Kind::Nixos, host)
+                .insert("nixpkgs", "devenv", p);
+        }
+        // A fifth host pinned to a different revision stays separate.
+        let mut other = pin("2026-10-26");
+        other.reason = Reason::Build;
+        other.locked = json!({ "rev": "1e69be93f9062222", "narHash": "sha256-o" });
+        other.failed_drv = Some("/nix/store/eeee-nix-fetchers-2.35.drv".into());
+        other.version = Some("2.3.0".into());
+        f.entry_mut(Kind::Nixos, "pi")
+            .insert("nixpkgs", "devenv", other);
+
+        let s = summary(&f, today(), 14, 7);
+        assert_eq!(s["pins"], 2);
+        assert_eq!(s["pin_entries"], 5);
+        assert_eq!(s["items"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            s["items"][0]["name"],
+            "devenv (galaxybook, home, ideapad, vps)"
+        );
+        assert_eq!(
+            s["items"][0]["label"],
+            "4d, nix-fetchers-2.35 failed to build; pinned to 2.4.0 at 41313869bff0"
+        );
+        assert_eq!(
+            s["items"][0]["targets"],
+            json!(["host galaxybook", "host home", "host ideapad", "host vps"])
+        );
+        assert_eq!(s["items"][0]["since"], "2026-10-23");
+        assert_eq!(s["items"][1]["name"], "devenv (pi)");
+        assert_eq!(
+            s["items"][1]["label"],
+            "1d, nix-fetchers-2.35 failed to build; pinned to 2.3.0 at 1e69be93f906"
+        );
+        assert_eq!(s["items"][1]["targets"], json!(["host pi"]));
+    }
+
+    #[test]
+    fn mixed_hosts_and_homes_name_their_kind() {
+        let mut f = PinsFile::default();
+        f.entry_mut(Kind::Nixos, "home")
+            .insert("nixpkgs", "devenv", pin("2026-10-25"));
+        f.entry_mut(Kind::Home, "alice")
+            .insert("nixpkgs", "devenv", pin("2026-10-26"));
+        let s = summary(&f, today(), 14, 7);
+        assert_eq!(s["pins"], 1);
+        assert_eq!(s["pin_entries"], 2);
+        assert_eq!(s["items"][0]["name"], "devenv (host home, home alice)");
+        assert_eq!(s["items"][0]["targets"], json!(["host home", "home alice"]));
+        assert_eq!(s["items"][0]["days"], 2);
+    }
+
+    #[test]
+    fn tarball_pins_with_different_nar_hashes_stay_separate() {
+        let mut f = PinsFile::default();
+        let mut a = pin("2026-10-25");
+        a.locked = json!({ "type": "tarball", "narHash": "sha256-aaaa" });
+        let mut b = pin("2026-10-25");
+        b.locked = json!({ "type": "tarball", "narHash": "sha256-bbbb" });
+        f.entry_mut(Kind::Nixos, "a").insert("nixpkgs", "hello", a);
+        f.entry_mut(Kind::Nixos, "b").insert("nixpkgs", "hello", b);
+        let s = summary(&f, today(), 14, 7);
+        assert_eq!(s["pins"], 2);
+        assert_eq!(s["items"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn target_column_formats_hosts_and_homes() {
+        assert_eq!(target_column(&[]), "");
+        assert_eq!(target_column(&[(Kind::Nixos, "laptop")]), "host laptop");
+        assert_eq!(
+            target_column(&[(Kind::Nixos, "a"), (Kind::Nixos, "b")]),
+            "hosts a, b"
+        );
+        assert_eq!(target_column(&[(Kind::Home, "alice")]), "home alice");
+        assert_eq!(
+            target_column(&[(Kind::Home, "alice"), (Kind::Home, "bob")]),
+            "homes alice, bob"
+        );
+        assert_eq!(
+            target_column(&[(Kind::Nixos, "home"), (Kind::Home, "alice")]),
+            "host home, home alice"
         );
     }
 
@@ -429,14 +659,15 @@ mod tests {
         let s = summary(&f, today(), 14, 7);
         assert_eq!(s["status"], "STALE");
         assert_eq!(s["stale"], 1);
-        assert_eq!(s["oldest"], "home alice: zed-editor, 26d");
+        assert_eq!(s["oldest"], "zed-editor (home alice), 26d");
         assert_eq!(s["items"][0]["label"], "26d, evaluation failed, STALE");
-        assert_eq!(s["items"][0]["name"], "home alice: zed-editor");
+        assert_eq!(s["items"][0]["name"], "zed-editor (home alice)");
         assert_eq!(s["items"][1]["name"], "host pi held");
         assert_eq!(s["items"][1]["label"], "2d, held: linux fails");
         assert_eq!(s["items"][1]["held_reason"], "linux fails");
-        assert_eq!(s["items"][0]["target"], "alice");
-        assert_eq!(s["items"][0]["target_kind"], "home");
+        assert_eq!(s["items"][1]["target"], "pi");
+        assert_eq!(s["items"][1]["target_kind"], "host");
+        assert_eq!(s["items"][0]["targets"], json!(["home alice"]));
         assert_eq!(s["items"][0]["inputs"][0], "nixpkgs");
         assert_eq!(s["items"][0]["attr"], "zed-editor");
     }

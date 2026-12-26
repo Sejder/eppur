@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- `eppur status` and `eppur status --json` now group identical package pins
+  across hosts and homes into one row naming the affected targets (e.g.
+  `devenv (galaxybook, home, ideapad, vps)` in JSON and `hosts galaxybook,
+  home, ideapad, vps` in the table), keeping the oldest pin date in the group.
+  `pins` counts distinct grouped pins (plus flake input pins) while
+  `pin_entries` keeps the total across all targets and package sets, and
+  package pin rows in JSON now carry `targets` in place of `target` and
+  `target_kind`, matching flake input rows.
+
 ## 0.2.5
 
 - New `eppur prune [--dry-run]` removes entries from `pins.json` (and saved

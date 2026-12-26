@@ -1873,4 +1873,19 @@ expect_log "skipped input toypkgs from"
 [ "$(jq_pins 'if !(f.hosts ? retired) && !(f.homes ? ghost) && (f.inputs or {}) == {} then "ok" else "resurrected"')" = ok ] || fail "merge resurrected retired targets or inputs"
 git -C "$sys" checkout -q -- flake.lock pins.json
 
+step "status and status --json group identical pins across hosts"
+COMMIT=false write_config "" '"input": "toypkgs", "inputDeny": ["*"]' '"a", "b"'
+"$eppur" pin hello --host a --input toypkgs --config "$config" 2>"$log" || fail "pinning hello on a failed: $(cat "$log")"
+"$eppur" pin hello --host b --input toypkgs --config "$config" 2>"$log" || fail "pinning hello on b failed: $(cat "$log")"
+"$eppur" status --config "$config" >"$work/stdout" 2>"$log" || fail "grouped status failed"
+grep -qE '^hosts a, b +hello \(toypkgs\) +pinned by hand +' "$work/stdout" || fail "status did not group hello across a and b: $(cat "$work/stdout")"
+grep -qF "1 pinned package, 0 held, 0 stale" "$work/stdout" || fail "grouped status count wrong: $(cat "$work/stdout")"
+"$eppur" status --json --config "$config" >"$work/status.json" 2>"$log" || fail "grouped status --json failed"
+json_field() { nix eval --raw --impure --expr "let j = builtins.fromJSON (builtins.readFile $work/status.json); in toString ($1)"; }
+[ "$(json_field j.pins)" = 1 ] || fail "grouped status --json pins is $(json_field j.pins)"
+[ "$(json_field j.pin_entries)" = 2 ] || fail "grouped status --json pin_entries is $(json_field j.pin_entries)"
+[ "$(json_field '(builtins.head j.items).name')" = "hello (a, b)" ] || fail "grouped status --json name is $(json_field '(builtins.head j.items).name')"
+[ "$(json_field 'builtins.concatStringsSep "," (builtins.head j.items).targets')" = "host a,host b" ] || fail "grouped status --json targets wrong"
+git -C "$sys" checkout -q -- pins.json
+
 printf '\nall e2e steps passed\n'

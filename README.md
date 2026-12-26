@@ -530,27 +530,31 @@ homepage-dashboard `customapi` widget:
 
 ```json
 {"status":"PINNED","pins":1,"pin_entries":2,"held":0,"stale":0,
- "oldest":"host laptop: open-webui, 3d","oldest_days":3,"list":"host laptop: open-webui (3d)",
- "items":[{"name":"host laptop: open-webui","label":"3d, evaluation failed; pinned to 0.6.30 at 718f670e8453","inputs":["nixpkgs","nixpkgs-unstable"],...}],
+ "oldest":"open-webui (laptop), 3d","oldest_days":3,"list":"open-webui (laptop) (3d)",
+ "items":[{"name":"open-webui (laptop)","label":"3d, evaluation failed; pinned to 0.6.30 at 718f670e8453","targets":["host laptop"],"inputs":["nixpkgs","nixpkgs-unstable"],...}],
  "warn_after_days":14,"generated":"2026-10-30"}
 ```
 
 `status` is the most urgent of `STALE` (a pin or hold older than
 `warnAfterDays`), `HELD`, `PINNED` and `OK`. Manual pins never go stale. `items`
-has one row per pinned package or held host for a `dynamic-list` widget, and a
-single `OK` row when nothing is pinned; targets are named `host NAME` and
-`home NAME`, as everywhere else. `pins` counts packages and flake inputs,
-`input_pins` the flake inputs, `pin_entries` the pins
-across package sets. For scripts, each row also has `target`, `target_kind`
-(`host` or `home`) and `since`, plus `inputs` and `attr` for a pin or
-`held_reason` for a hold. A pin's row says why and what it provides: `cause`
+has one row per distinct pinned package, held target or pinned flake input for a
+`dynamic-list` widget, and a single `OK` row when nothing is pinned. Identical
+package pins across several targets are grouped into one row naming the package
+and its targets (e.g. `devenv (galaxybook, home, ideapad, vps)`, or with `host`
+/ `home` prefixes when homes are included), taking the oldest date in the group.
+`pins` counts grouped package pins and flake inputs, `input_pins` the flake
+inputs, and `pin_entries` the underlying pins across all targets and package
+sets. For scripts, a package pin's row has `targets` (named `host NAME` and
+`home NAME`, as everywhere else), `inputs`, `attr` and `since`, plus why and what
+it provides: `cause`
 (e.g. "cloudflared-2026.10.3 failed to build"), `failed` and `failed_version`
 (the derivation that failed), `version` (what the pin provides), `donor`,
 `rev` and `rev_date` (the revision it is pinned to), `tried`, `retry_from` (the
 day an unchanged failure is retried anyway), `error` for an evaluation failure,
 and `sets` with the same per package set; its `label` sums it up, e.g.
 "1d, cloudflared-2026.10.3 failed to build; pinned to 2026.10.3 from nixpkgs-stable".
-A hold's `label` carries the first line of `held_reason`, with store paths
+A hold's row has `target`, `target_kind` (`host` or `home`), `since` and
+`held_reason`; its `label` carries the first line of `held_reason`, with store paths
 shortened to their names and cut at 80 characters, e.g. "today, held: its system
 did not build: ...". A flake input's row has `input`, `targets` (the targets it
 failed on), `since`, `cause` (e.g. "aws-lc-5.12.0 failed to build", or
@@ -562,17 +566,17 @@ breaks host pi; kept at ff459c63e3bb", with the error cut the same way, and
 REV" while `retrying`. The cause is that of the first target to fail. A label
 gets ", STALE" appended once it is older than warn_after_days.
 Ages are in local days
-and computed when it runs, so regenerate it regularly. The text `status` marks
-the same pins and holds `STALE`.
+and computed when it runs, so regenerate it regularly. The text `status` groups
+identical package pins the same way and marks old pins and holds `STALE`.
 
 The text `eppur status`:
 
 ```
 flake /home/alice/nixos
-TARGET       PACKAGE (SETS)                          REASON           SINCE
-host laptop  open-webui (nixpkgs, nixpkgs-unstable)  evaluation failed  2026-10-20 (8d)  0.6.30 at 718f670e8453
-host server  -                                       whole host held  2026-10-01 (27d) STALE
+TARGET               PACKAGE (SETS)                          REASON             SINCE
+host server          -                                       whole host held    2026-10-01 (27d) STALE
     nixpkgs.linux fails and is on the never-pin list
+hosts laptop, tower  open-webui (nixpkgs, nixpkgs-unstable)  evaluation failed  2026-10-20 (8d)  0.6.30 at 718f670e8453
 1 pinned package, 1 held, 1 stale (older than 14 days).
 ```
 

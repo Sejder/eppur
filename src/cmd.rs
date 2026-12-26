@@ -1471,7 +1471,13 @@ pub fn status(at: &Where, json: bool) -> Result<ExitCode> {
         println!("no pins.json in {}", ctx.flake.display());
         return Ok(ExitCode::SUCCESS);
     }
+    for line in format_status(&file, today, warn) {
+        println!("{line}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
 
+fn format_status(file: &PinsFile, today: i64, warn: i64) -> Vec<String> {
     struct Row {
         target: String,
         what: String,
@@ -1479,7 +1485,21 @@ pub fn status(at: &Where, json: bool) -> Result<ExitCode> {
         since: String,
         note: Option<String>,
     }
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct GroupKey {
+        what: String,
+        reason: String,
+        revs: String,
+        manual: bool,
+    }
+    struct Group<'a> {
+        targets: Vec<(Kind, &'a str)>,
+        days: Option<i64>,
+        since: &'a str,
+    }
     let mut rows: Vec<Row> = Vec::new();
+    let mut groups: std::collections::BTreeMap<GroupKey, Group<'_>> =
+        std::collections::BTreeMap::new();
     let (mut pins, mut held, mut stale) = (0, 0, 0);
     let mut since = |date_text: &str, manual: bool| {
         let age = date::parse(date_text).map(|d| today - d);
@@ -1498,7 +1518,7 @@ pub fn status(at: &Where, json: bool) -> Result<ExitCode> {
         if let Some(h) = &entry.held {
             held += 1;
             rows.push(Row {
-                target: target.clone(),
+                target,
                 what: "-".into(),
                 reason: format!("whole {} held", kind.noun()),
                 since: since(&h.since, false),
@@ -1506,7 +1526,6 @@ pub fn status(at: &Where, json: bool) -> Result<ExitCode> {
             });
         }
         for (attr, sets) in entry.packages() {
-            pins += 1;
             let pin = sets[0].1;
             let inputs: Vec<&str> = sets.iter().map(|(i, _)| *i).collect();
             let queued = sets.iter().any(|(_, p)| p.checked_nar_hash.is_empty())
@@ -1526,22 +1545,47 @@ pub fn status(at: &Where, json: bool) -> Result<ExitCode> {
                     }
                 })
                 .collect();
-            rows.push(Row {
-                target: target.clone(),
+            let key = GroupKey {
                 what: format!("{attr} ({})", inputs.join(", ")),
                 reason: format!(
                     "{}{}",
                     crate::summary::cause(pin),
                     if queued { ", retry queued" } else { "" }
                 ),
-                since: format!(
-                    "{}  {}",
-                    since(&pin.since, pin.reason == Reason::Manual),
-                    revs.into_iter().collect::<Vec<_>>().join(", ")
-                ),
-                note: None,
-            });
+                revs: revs.into_iter().collect::<Vec<_>>().join(", "),
+                manual: pin.reason == Reason::Manual,
+            };
+            let days = date::parse(&pin.since).map(|d| today - d);
+            match groups.get_mut(&key) {
+                Some(group) => {
+                    group.targets.push((kind, name));
+                    if days.unwrap_or(i64::MAX) > group.days.unwrap_or(i64::MAX) {
+                        group.days = days;
+                        group.since = &pin.since;
+                    }
+                }
+                None => {
+                    groups.insert(
+                        key,
+                        Group {
+                            targets: vec![(kind, name)],
+                            days,
+                            since: &pin.since,
+                        },
+                    );
+                }
+            }
         }
+    }
+    for (key, group) in groups {
+        pins += 1;
+        rows.push(Row {
+            target: crate::summary::target_column(&group.targets),
+            what: key.what,
+            reason: key.reason,
+            since: format!("{}  {}", since(group.since, key.manual), key.revs),
+            note: None,
+        });
     }
     let input_pins = file.inputs.len();
     for (input, pin) in &file.inputs {
@@ -1571,8 +1615,7 @@ pub fn status(at: &Where, json: bool) -> Result<ExitCode> {
         });
     }
     if rows.is_empty() {
-        println!("no pins and nothing held");
-        return Ok(ExitCode::SUCCESS);
+        return vec!["no pins and nothing held".into()];
     }
     let width = |f: fn(&Row) -> &str, title: &str| {
         rows.iter()
@@ -1586,20 +1629,21 @@ pub fn status(at: &Where, json: bool) -> Result<ExitCode> {
         width(|r| &r.what, "PACKAGE (SETS)"),
         width(|r| &r.reason, "REASON"),
     );
-    println!(
+    let mut out = Vec::new();
+    out.push(format!(
         "{:wt$}  {:ww$}  {:wr$}  SINCE",
         "TARGET", "PACKAGE (SETS)", "REASON"
-    );
+    ));
     for r in &rows {
-        println!(
+        out.push(format!(
             "{:wt$}  {:ww$}  {:wr$}  {}",
             r.target, r.what, r.reason, r.since
-        );
+        ));
         if let Some(note) = &r.note {
-            println!("    {note}");
+            out.push(format!("    {note}"));
         }
     }
-    println!(
+    out.push(format!(
         "{}, {}{held} held, {stale} stale (older than {warn} days).",
         engine::plural(pins, "pinned package"),
         if input_pins > 0 {
@@ -1607,8 +1651,8 @@ pub fn status(at: &Where, json: bool) -> Result<ExitCode> {
         } else {
             String::new()
         }
-    );
-    Ok(ExitCode::SUCCESS)
+    ));
+    out
 }
 
 pub fn why(at: &Where, pick: &Pick, attr: &str) -> Result<ExitCode> {
@@ -2047,5 +2091,49 @@ mod tests {
         );
         assert!(parse_duration("soon").is_err());
         assert!(parse_duration("1h30min").is_err());
+    }
+
+    #[test]
+    fn text_status_groups_identical_pins() {
+        let mut f = PinsFile::default();
+        for (host, hash, since) in [
+            ("galaxybook", "aaaa", "2026-10-23"),
+            ("home", "bbbb", "2026-10-25"),
+            ("vps", "cccc", "2026-10-23"),
+        ] {
+            let mut p = Pin::new(
+                serde_json::json!({ "rev": "41313869bff01111", "narHash": "sha256-d" }),
+                since.into(),
+                Reason::Build,
+                "sha256-c".into(),
+            );
+            p.failed_drv = Some(format!("/nix/store/{hash}-nix-fetchers-2.35.drv"));
+            p.version = Some("2.4.0".into());
+            f.entry_mut(Kind::Nixos, host)
+                .insert("nixpkgs", "devenv", p);
+        }
+        let mut single = Pin::new(
+            serde_json::json!({ "rev": "1e69be93f9062222", "narHash": "sha256-a" }),
+            "2026-10-26".into(),
+            Reason::Build,
+            "sha256-c".into(),
+        );
+        single.failed_drv = Some("/nix/store/dddd-anki-26.11.drv".into());
+        single.version = Some("26.09.4".into());
+        f.entry_mut(Kind::Nixos, "ideapad")
+            .insert("nixpkgs", "anki", single);
+
+        let lines = format_status(&f, date::parse("2026-10-27").unwrap(), 14);
+        assert_eq!(lines.len(), 4); // header + 2 rows + summary
+        assert!(lines[1].starts_with("host ideapad "));
+        assert!(lines[1].contains("anki (nixpkgs)"));
+        assert!(lines[2].starts_with("hosts galaxybook, home, vps "));
+        assert!(lines[2].contains("devenv (nixpkgs)"));
+        assert!(lines[2].contains("2026-10-23 (4d)"));
+        assert!(lines[2].contains("2.4.0 at 41313869bff0"));
+        assert_eq!(
+            lines[3],
+            "2 pinned packages, 0 held, 0 stale (older than 14 days)."
+        );
     }
 }
